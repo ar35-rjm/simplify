@@ -12,6 +12,14 @@ pub struct AudioSink {
     pub is_group: bool,
 }
 
+/// Backend-agnostic view of the audio graph, used by `core::state` and fakes.
+#[derive(Debug, Clone, Default)]
+pub struct AudioSnapshot {
+    pub sinks: Vec<AudioSink>,
+    pub links: Vec<(u64, u64)>,
+    pub delays_ms: HashMap<u64, i64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PortKind {
     Monitor,
@@ -233,6 +241,14 @@ impl Dump {
         }
         offsets
     }
+
+    pub fn snapshot(&self) -> AudioSnapshot {
+        AudioSnapshot {
+            sinks: self.sinks(),
+            links: self.links(),
+            delays_ms: self.latency_offsets(),
+        }
+    }
 }
 
 pub fn list_sinks() -> Result<Vec<AudioSink>> {
@@ -251,6 +267,12 @@ pub fn latency_offsets() -> Result<HashMap<u64, i64>> {
     Ok(dump()?.latency_offsets())
 }
 
+pub fn snapshot() -> Result<AudioSnapshot> {
+    Ok(dump()?.snapshot())
+}
+
+/// Create a native PipeWire null-audio-sink node. `object.linger` keeps the
+/// node alive after the short-lived `pw-cli` client disconnects.
 pub fn create_group(group_name: &str) -> Result<String> {
     let sink_name = group_sink_name(group_name);
     if list_sinks()?.iter().any(|s| s.node_name == sink_name) {
@@ -258,41 +280,28 @@ pub fn create_group(group_name: &str) -> Result<String> {
     }
 
     let description = quote_module_arg(&format!("Group:{group_name}"));
-    run(
-        "pactl",
-        &[
-            "load-module",
-            "module-null-sink",
-            &format!("sink_name={sink_name}"),
-            &format!("sink_properties=device.description={description}"),
-        ],
-    )
-    .context("Failed to create virtual sink")?;
+    let props = format!(
+        "{{ factory.name = support.null-audio-sink; node.name = \"{sink_name}\"; node.description = {description}; media.class = \"Audio/Sink\"; audio.position = [ FL FR ]; object.linger = true; }}"
+    );
+    run("pw-cli", &["create-node", "adapter", &props])
+        .context("Failed to create virtual sink via pw-cli")?;
     Ok(sink_name)
 }
 
 pub fn remove_group(group_name: &str) -> Result<()> {
     let sink_name = group_sink_name(group_name);
-    let out = run("pactl", &["list", "short", "modules"])?;
-    let wanted = format!("sink_name={sink_name}");
-    let mut removed = false;
+    let ids: Vec<String> = list_sinks()?
+        .into_iter()
+        .filter(|s| s.node_name == sink_name)
+        .map(|s| s.id.to_string())
+        .collect();
 
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let mut fields = line.split_whitespace();
-        let Some(id) = fields.next() else { continue };
-        // Format: index, module name, then the module's arguments.
-        if fields.next() != Some("module-null-sink") {
-            continue;
-        }
-        if fields.any(|arg| arg == wanted) {
-            run("pactl", &["unload-module", id])
-                .with_context(|| format!("Failed to unload module {id}"))?;
-            removed = true;
-        }
-    }
-
-    if !removed {
+    if ids.is_empty() {
         return Err(anyhow!("No group named '{group_name}' was found"));
+    }
+    for id in ids {
+        run("pw-cli", &["destroy", &id])
+            .with_context(|| format!("Failed to destroy group node {id}"))?;
     }
     Ok(())
 }

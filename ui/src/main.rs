@@ -2,7 +2,7 @@ use eframe::egui;
 use simplify_core::{
     bluez::{self, BtDevice},
     pipewire::{self, AudioSink},
-    state::{self, GroupMembership, GroupOutcome, Snapshot},
+    state::{self, GroupMembership, GroupOutcome, RestoreReport, Snapshot},
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -14,6 +14,7 @@ enum UiEvent {
     ConnectionResult(Result<String, String>),
     GroupResult(Result<GroupOutcome, String>),
     ActionResult(Result<String, String>),
+    RestoreResult(Result<RestoreReport, String>),
 }
 
 struct SimplifyApp {
@@ -49,7 +50,17 @@ impl SimplifyApp {
             rx,
         };
         app.refresh_all();
+        app.restore_if_configured();
         app
+    }
+
+    /// Restore saved groups once at startup if the config opts in.
+    fn restore_if_configured(&self) {
+        let tx = self.tx.clone();
+        self.rt_handle.spawn_blocking(move || {
+            let result = state::restore_groups().map_err(|e| e.to_string());
+            let _ = tx.send(UiEvent::RestoreResult(result));
+        });
     }
 
     /// Refresh PipeWire state on a blocking thread and BlueZ state on the
@@ -123,7 +134,7 @@ impl SimplifyApp {
 
         let tx = self.tx.clone();
         self.rt_handle.spawn_blocking(move || {
-            let result = pipewire::unlink_from_group(&group, &target)
+            let result = state::unlink_from_group(&group, &target)
                 .map(|()| format!("Unlinked '{target}' from '{group}'"))
                 .map_err(|e| e.to_string());
             let _ = tx.send(UiEvent::ActionResult(result));
@@ -140,7 +151,7 @@ impl SimplifyApp {
 
         let tx = self.tx.clone();
         self.rt_handle.spawn_blocking(move || {
-            let result = pipewire::remove_group(&group)
+            let result = state::remove_group(&group)
                 .map(|()| format!("Removed group '{group}'"))
                 .map_err(|e| e.to_string());
             let _ = tx.send(UiEvent::ActionResult(result));
@@ -152,7 +163,7 @@ impl SimplifyApp {
 
         let tx = self.tx.clone();
         self.rt_handle.spawn_blocking(move || {
-            let result = pipewire::set_delay_ms(node_id, delay_ms)
+            let result = state::set_delay_ms(node_id, delay_ms)
                 .map(|()| format!("Set {delay_ms}ms delay on node {node_id}"))
                 .map_err(|e| e.to_string());
             let _ = tx.send(UiEvent::ActionResult(result));
@@ -203,6 +214,19 @@ impl SimplifyApp {
                     needs_refresh = true;
                 }
                 UiEvent::ActionResult(Err(err)) => self.status_msg = format!("Error: {err}"),
+                UiEvent::RestoreResult(Ok(report)) => {
+                    if !report.restored.is_empty() || !report.failed.is_empty() {
+                        self.status_msg = format!(
+                            "Restored {} group(s), {} failed",
+                            report.restored.len(),
+                            report.failed.len()
+                        );
+                        needs_refresh = true;
+                    }
+                }
+                UiEvent::RestoreResult(Err(err)) => {
+                    self.status_msg = format!("Restore failed: {err}")
+                }
             }
         }
         if needs_refresh || self.last_refresh.elapsed() > Duration::from_secs(5) {

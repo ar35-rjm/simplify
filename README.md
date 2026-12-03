@@ -11,8 +11,8 @@ apply per-sink latency offsets to correct echo or drift.
 - BlueZ with a running `bluetoothd` (device connect/disconnect uses the D-Bus
   `org.bluez.Device1` interface)
 - PipeWire and its command-line tools: `pw-dump`, `pw-link`, `pw-cli`
-- `pactl` from `pipewire-pulse` — used to create and remove the virtual group
-  sink (`module-null-sink`)
+  (`pw-cli` creates and destroys the virtual group sink via
+  `support.null-audio-sink`; no PulseAudio compatibility layer is needed)
 
 The UI needs a graphical session; the CLI works headless.
 
@@ -30,6 +30,9 @@ The binaries are `target/release/simplify` (CLI) and
 ```sh
 # List Bluetooth devices and PipeWire sinks
 simplify devices
+
+# List groups with their linked speakers
+simplify groups
 
 # Connect / disconnect by MAC address or (part of) the device name
 simplify connect "Living Room Speaker"
@@ -61,15 +64,50 @@ The UI uses one group name for both creating and editing a group. It shows the
 speakers actually linked to that group (read from PipeWire links), lets you
 unlink them, and applies latency changes when a slider is released.
 
+## Configuration
+
+Group definitions are saved to `~/.config/simplify/config.json` (or
+`$XDG_CONFIG_HOME/simplify/config.json`). Each group is keyed by its raw name,
+so `living-room` and `living_room` stay distinct even though they map to the
+same PipeWire node name.
+
+```json
+{
+  "restore_on_startup": false,
+  "groups": [
+    { "name": "living-room", "members": ["bluez_output.one", "bluez_output.two"] }
+  ]
+}
+```
+
+Creating, unlinking, and ungrouping update this file automatically. Set
+`restore_on_startup` to `true` to recreate saved groups when the UI starts;
+unavailable speakers are reported rather than aborting the restore.
+
 ## Architecture
 
-- `core` (`simplify-core`) owns all Bluetooth and PipeWire logic plus a small
-  state layer that both frontends share. PipeWire state is read from a single
+- `core` (`simplify-core`) owns all Bluetooth and PipeWire logic, a shared
+  state layer, and the config store. PipeWire state is read from a single
   `pw-dump` snapshot; all helper commands check their exit status and report
-  stderr.
+  stderr. `AudioBackend`/`BluetoothBackend` traits keep the state layer
+  testable with fakes.
 - `cli` is a thin `clap` frontend.
 - `ui` is a thin `eframe`/`egui` frontend. Long-running PipeWire and D-Bus work
   runs off the UI thread and returns results over a channel.
 
 Run `cargo test --workspace` for unit tests of the parsing, name resolution,
-and matching logic.
+state logic, and config persistence.
+
+### Integration tests
+
+Opt-in tests exercise the real audio stack:
+
+```sh
+SIMPLIFY_TEST_SINK=bluez_output.one \
+cargo test -p simplify-core --test integration -- --ignored --nocapture
+```
+
+`SIMPLIFY_TEST_BT_DEVICE` is required for the Bluetooth test; setting
+`SIMPLIFY_TEST_BT_CONNECT=1` also performs a connect/disconnect cycle. These
+tests are ignored by default and run in a manual CI job on a self-hosted runner
+with PipeWire and BlueZ.

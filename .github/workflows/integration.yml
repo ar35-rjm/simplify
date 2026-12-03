@@ -1,0 +1,20 @@
+name: Integration tests
+
+# These tests need a real audio stack and a paired Bluetooth device. They are
+# manual-only and expect a self-hosted runner labelled "audio" with PipeWire
+# and BlueZ running. See README.md for the required environment variables.
+on:
+  workflow_dispatch:
+
+jobs:
+  integration:
+    runs-on: [self-hosted, linux, audio]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run opt-in integration tests
+        env:
+          SIMPLIFY_TEST_SINK: ${{ vars.SIMPLIFY_TEST_SINK }}
+          SIMPLIFY_TEST_BT_DEVICE: ${{ vars.SIMPLIFY_TEST_BT_DEVICE }}
+          SIMPLIFY_TEST_BT_CONNECT: ${{ vars.SIMPLIFY_TEST_BT_CONNECT }}
+        run: cargo test -p simplify-core --test integration -- --ignored --nocapture

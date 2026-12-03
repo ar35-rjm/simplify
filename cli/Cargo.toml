@@ -1,0 +1,10 @@
+[package]
+name = "cli"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = { workspace = true }
+core = { path = "../core" }
+clap = { version = "4.5", features = ["derive"] }
+tokio = { workspace = true }

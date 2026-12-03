@@ -1,12 +1,20 @@
-use anyhow::{anyhow, Result};
-use core::{bluez, pipewire};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
+use serde_json::{json, Value};
+use simplify_core::{bluez, pipewire, state};
 
 #[derive(Parser)]
-#[command(name = "simplify", about = "Lightweight Bluetooth audio router & grouper")]
+#[command(
+    name = "simplify",
+    about = "Lightweight Bluetooth audio router & grouper",
+    version
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+    /// Print machine-readable JSON instead of human-readable text
+    #[arg(long, global = true)]
+    json: bool,
 }
 
 #[derive(Subcommand)]
@@ -31,87 +39,154 @@ enum Commands {
     Sync { speaker: String, delay_ms: i64 },
 }
 
+fn emit(json_mode: bool, message: impl AsRef<str>, value: Value) -> Result<()> {
+    if json_mode {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        println!("{}", message.as_ref());
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
         Commands::Devices => {
-            println!("=== Bluetooth Devices ===");
-            for d in bluez::list_devices().await? {
-                let state = if d.connected { "CONNECTED" } else { "disconnected" };
-                println!("  {} [{}] ({})", d.name, d.address, state);
-            }
+            let devices = bluez::list_devices().await?;
+            let sinks = pipewire::list_sinks()?;
 
-            println!("\n=== PipeWire Audio Sinks ===");
-            for s in pipewire::list_sinks()? {
-                let tag = if s.is_group {
-                    "[GROUP]"
-                } else if s.is_bluetooth {
-                    "[BT]"
-                } else {
-                    "[LOCAL]"
-                };
-                println!("  #{} {} {} -> {}", s.id, tag, s.description, s.node_name);
+            if cli.json {
+                emit(
+                    true,
+                    "",
+                    json!({
+                        "devices": devices.iter().map(|d| json!({
+                            "name": d.name,
+                            "address": d.address,
+                            "connected": d.connected,
+                            "paired": d.paired,
+                        })).collect::<Vec<_>>(),
+                        "sinks": sinks.iter().map(|s| json!({
+                            "id": s.id,
+                            "name": s.node_name,
+                            "description": s.description,
+                            "type": if s.is_group { "group" } else if s.is_bluetooth { "bluetooth" } else { "local" },
+                        })).collect::<Vec<_>>(),
+                    }),
+                )?;
+            } else {
+                let mut message = String::from("=== Bluetooth Devices ===\n");
+                for d in &devices {
+                    let state = if d.connected {
+                        "CONNECTED"
+                    } else {
+                        "disconnected"
+                    };
+                    message.push_str(&format!("  {} [{}] ({})\n", d.name, d.address, state));
+                }
+                message.push_str("\n=== PipeWire Audio Sinks ===\n");
+                for s in &sinks {
+                    let tag = if s.is_group {
+                        "[GROUP]"
+                    } else if s.is_bluetooth {
+                        "[BT]"
+                    } else {
+                        "[LOCAL]"
+                    };
+                    message.push_str(&format!(
+                        "  #{} {} {} -> {}\n",
+                        s.id, tag, s.description, s.node_name
+                    ));
+                }
+                emit(false, message.trim_end(), Value::Null)?;
             }
         }
 
         Commands::Connect { device } => {
             let dev = bluez::set_connection(&device, true).await?;
-            println!("Connected to {} ({})", dev.name, dev.address);
+            emit(
+                cli.json,
+                format!("Connected to {} ({})", dev.name, dev.address),
+                json!({ "name": dev.name, "address": dev.address, "connected": dev.connected }),
+            )?;
         }
 
         Commands::Disconnect { device } => {
             let dev = bluez::set_connection(&device, false).await?;
-            println!("Disconnected from {} ({})", dev.name, dev.address);
+            emit(
+                cli.json,
+                format!("Disconnected from {} ({})", dev.name, dev.address),
+                json!({ "name": dev.name, "address": dev.address, "connected": dev.connected }),
+            )?;
         }
 
         Commands::Group { name, speakers } => {
-            let group_sink = pipewire::create_group(&name)?;
-            let sinks = pipewire::list_sinks()?;
-
-            for query in speakers {
-                let target = resolve_sink(&sinks, &query)?;
-                pipewire::link_to_group(&name, &target.node_name)?;
-                println!("Linked '{}' -> '{}'", target.description, group_sink);
+            let outcome = state::create_group_with_sinks(&name, &speakers)?;
+            let mut message = format!(
+                "Group '{}' ready ({} sink(s) linked)",
+                outcome.group_sink,
+                outcome.linked.len()
+            );
+            if !outcome.failed.is_empty() {
+                message.push_str("\nFailed links:\n");
+                for (speaker, error) in &outcome.failed {
+                    message.push_str(&format!("  {speaker}: {error}\n"));
+                }
             }
-            println!("\nSelect 'Group:{name}' as your output device in system sound settings.");
+            message.push_str(&format!(
+                "\nSelect 'Group:{name}' as your output device in system sound settings."
+            ));
+            emit(
+                cli.json,
+                message,
+                json!({
+                    "group": outcome.group_sink,
+                    "linked": outcome.linked,
+                    "failed": outcome.failed,
+                }),
+            )?;
         }
 
         Commands::Unlink { group, speaker } => {
             let sinks = pipewire::list_sinks()?;
-            let target = resolve_sink(&sinks, &speaker)?;
+            let target = state::resolve_sink(&sinks, &speaker)?;
             pipewire::unlink_from_group(&group, &target.node_name)?;
-            println!("Unlinked '{}' from group '{}'", target.description, group);
+            emit(
+                cli.json,
+                format!("Unlinked '{}' from group '{}'", target.description, group),
+                json!({ "group": group, "speaker": target.node_name }),
+            )?;
         }
 
         Commands::Ungroup { name } => {
             pipewire::remove_group(&name)?;
-            println!("Removed group '{}'", name);
+            emit(
+                cli.json,
+                format!("Removed group '{name}'"),
+                json!({ "group": name, "removed": true }),
+            )?;
         }
 
         Commands::Sync { speaker, delay_ms } => {
             let sinks = pipewire::list_sinks()?;
-            let target = resolve_sink(&sinks, &speaker)?;
+            let target = state::resolve_sink(&sinks, &speaker)?;
             pipewire::set_delay_ms(target.id, delay_ms)?;
-            println!("Set {}ms latency offset on '{}'", delay_ms, target.description);
+            emit(
+                cli.json,
+                format!(
+                    "Set {}ms latency offset on '{}'",
+                    delay_ms, target.description
+                ),
+                json!({
+                    "speaker": target.node_name,
+                    "node_id": target.id,
+                    "delay_ms": delay_ms,
+                }),
+            )?;
         }
     }
 
     Ok(())
-}
-
-fn resolve_sink<'a>(
-    sinks: &'a [pipewire::AudioSink],
-    query: &str,
-) -> Result<&'a pipewire::AudioSink> {
-    let q = query.to_lowercase();
-    sinks
-        .iter()
-        .find(|s| {
-            s.node_name.to_lowercase().contains(&q)
-                || s.description.to_lowercase().contains(&q)
-                || s.id.to_string() == q
-        })
-        .ok_or_else(|| anyhow!("No audio sink matching '{query}'"))
 }

@@ -1,10 +1,15 @@
 [package]
-name = "cli"
+name = "simplify-cli"
 version = "0.1.0"
 edition = "2021"
 
+[[bin]]
+name = "simplify"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = { workspace = true }
-core = { path = "../core" }
 clap = { version = "4.5", features = ["derive"] }
+serde_json = { workspace = true }
+simplify-core = { path = "../core" }
 tokio = { workspace = true }
